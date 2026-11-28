@@ -16,10 +16,11 @@ export default defineConfig({
   worker: defineWorker({
     ...responseStore.applicationWorker,
     name: "vcinema",
-    entrypoint: "vinext/server/fetch-handler",
+    entrypoint: "./worker/index.js",
     compatibilityDate: "2026-10-21",
     compatibilityFlags: ["nodejs_compat"],
     domains: ["vcinema.site"],
+    triggers: [{ type: "scheduled", schedule: "0 5 * * 1,4" }],
     assets: {
       htmlHandling: "none",
       notFoundHandling: "none",
