@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import Script from "next/script";
 import { FcGoogle } from "react-icons/fc";
 import { Button } from "@/components/ui/button";
-import { createBrowserSupabase } from "@/_lib/supabase-browser";
 
 const CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
 const DEFAULT_NEXT = "/searchMovies";
@@ -51,17 +50,24 @@ export default function GoogleSignInButton({ next }) {
         callback: async ({ credential }) => {
           setError(null);
           setIsPending(true);
-          const supabase = createBrowserSupabase();
-          const { error: signInError } = await supabase.auth.signInWithIdToken(
-            { provider: "google", token: credential, nonce }
-          );
-          if (signInError) {
+          try {
+            const res = await fetch("/api/auth/google", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ credential, nonce }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              setIsPending(false);
+              setError(data.error || "Google sign-in failed.");
+              return;
+            }
+            router.push(next || DEFAULT_NEXT);
+            router.refresh();
+          } catch {
             setIsPending(false);
-            setError(signInError.message);
-            return;
+            setError("Google sign-in failed. Please try again.");
           }
-          router.push(next || DEFAULT_NEXT);
-          router.refresh();
         },
       });
 

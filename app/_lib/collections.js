@@ -1,45 +1,49 @@
 "use server";
 import { auth } from "./auth";
 import { refreshData } from "./cache";
+import { getDB, isUniqueViolation } from "./db";
 import { generateSlug } from "./slug";
 import { toCollection } from "./collections-data";
 
-async function trySlug(supabase, id, userId, remaining = 3) {
+async function trySlug(db, id, userId, remaining = 3) {
   if (remaining <= 0) throw new Error("Could not generate unique slug");
   const slug = generateSlug();
-  const { error } = await supabase
-    .from("collections")
-    .update({
-      is_public: true,
-      public_slug: slug,
-      updated_at: new Date().toISOString(),
-    })
-    .eq("id", id)
-    .eq("user_id", userId);
-  if (!error) return { isPublic: true, publicSlug: slug };
-  if (error.code !== "23505") throw new Error(error.message);
-  return trySlug(supabase, id, userId, remaining - 1);
+  try {
+    await db
+      .prepare(
+        "UPDATE collections SET is_public = 1, public_slug = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+      )
+      .bind(slug, new Date().toISOString(), id, userId)
+      .run();
+    return { isPublic: true, publicSlug: slug };
+  } catch (error) {
+    if (!isUniqueViolation(error)) throw error;
+    return trySlug(db, id, userId, remaining - 1);
+  }
 }
 
 export async function listMyCollections() {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) return [];
 
-  const { data: collections } = await supabase
-    .from("collections")
-    .select("*")
-    .eq("user_id", user.id)
-    .order("updated_at", { ascending: false });
+  const db = getDB();
+  const { results: collections } = await db
+    .prepare(
+      "SELECT * FROM collections WHERE user_id = ? ORDER BY updated_at DESC",
+    )
+    .bind(user.id)
+    .all();
 
   const rows = collections ?? [];
   if (!rows.length) return [];
 
   const ids = rows.map((r) => r.id);
-  const { data: items } = await supabase
-    .from("collection_items")
-    .select("collection_id, imdb_id, poster, position")
-    .in("collection_id", ids)
-    .order("position", { ascending: true });
+  const { results: items } = await db
+    .prepare(
+      "SELECT collection_id, imdb_id, poster, position FROM collection_items WHERE collection_id IN (SELECT value FROM json_each(?)) ORDER BY position ASC",
+    )
+    .bind(JSON.stringify(ids))
+    .all();
 
   const meta = new Map();
   for (const id of ids) meta.set(id, { count: 0, coverPoster: null });
@@ -56,121 +60,155 @@ export async function listMyCollections() {
     toCollection(r, {
       itemCount: meta.get(r.id).count,
       coverPoster: meta.get(r.id).coverPoster,
-    })
+    }),
   );
 }
 
 export async function createCollection({ title, description }) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) throw new Error("Not authenticated");
   const clean = (title ?? "").trim().slice(0, 120);
   if (!clean) throw new Error("Title required");
 
-  const { data, error } = await supabase
-    .from("collections")
-    .insert({
-      user_id: user.id,
-      title: clean,
-      description: (description ?? "").trim().slice(0, 500) || null,
-    })
-    .select("id")
-    .single();
-  if (error) throw new Error(error.message);
+  const id = crypto.randomUUID();
+  await getDB()
+    .prepare(
+      "INSERT INTO collections (id, user_id, title, description) VALUES (?, ?, ?, ?)",
+    )
+    .bind(id, user.id, clean, (description ?? "").trim().slice(0, 500) || null)
+    .run();
+
   refreshData();
-  return data.id;
+  return id;
 }
 
 export async function deleteCollection(id) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) throw new Error("Not authenticated");
-  await supabase
-    .from("collections")
-    .delete()
-    .eq("id", id)
-    .eq("user_id", user.id);
+  await getDB()
+    .prepare("DELETE FROM collections WHERE id = ? AND user_id = ?")
+    .bind(id, user.id)
+    .run();
   refreshData();
 }
 
 export async function togglePublic(id) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) throw new Error("Not authenticated");
 
-  const { data: row } = await supabase
-    .from("collections")
-    .select("is_public")
-    .eq("id", id)
-    .eq("user_id", user.id)
-    .maybeSingle();
+  const db = getDB();
+  const row = await db
+    .prepare("SELECT is_public FROM collections WHERE id = ? AND user_id = ?")
+    .bind(id, user.id)
+    .first();
   if (!row) throw new Error("Not found");
 
   if (row.is_public) {
-    await supabase
-      .from("collections")
-      .update({
-        is_public: false,
-        public_slug: null,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("id", id)
-      .eq("user_id", user.id);
+    await db
+      .prepare(
+        "UPDATE collections SET is_public = 0, public_slug = NULL, updated_at = ? WHERE id = ? AND user_id = ?",
+      )
+      .bind(new Date().toISOString(), id, user.id)
+      .run();
     refreshData();
     return { isPublic: false, publicSlug: null };
   }
 
-  const result = await trySlug(supabase, id, user.id);
+  const result = await trySlug(db, id, user.id);
   refreshData();
   return result;
 }
 
 export async function addItem(collectionId, item) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) throw new Error("Not authenticated");
 
-  const { data, error } = await supabase.rpc("collection_add_item", {
-    p_collection_id: collectionId,
-    p_imdb_id: item.imdbID,
-    p_title: item.title ?? "Untitled",
-    p_poster: item.poster && item.poster !== "N/A" ? item.poster : null,
-    p_year: item.year ?? null,
-  });
-  if (error) throw new Error(error.message);
+  const db = getDB();
+  const now = new Date().toISOString();
+  const title = item.title ?? "Untitled";
+  const poster = item.poster && item.poster !== "N/A" ? item.poster : null;
+  const year = item.year ?? null;
+
+  const [insertRes, updateRes] = await db.batch([
+    db
+      .prepare(
+        `INSERT OR IGNORE INTO collection_items (collection_id, imdb_id, title, poster, year, position)
+         SELECT ?, ?, ?, ?, ?, COALESCE((SELECT MAX(position) + 1 FROM collection_items WHERE collection_id = ?), 0)
+         WHERE EXISTS (SELECT 1 FROM collections WHERE id = ? AND user_id = ?)`,
+      )
+      .bind(
+        collectionId,
+        item.imdbID,
+        title,
+        poster,
+        year,
+        collectionId,
+        collectionId,
+        user.id,
+      ),
+    db
+      .prepare("UPDATE collections SET updated_at = ? WHERE id = ? AND user_id = ?")
+      .bind(now, collectionId, user.id),
+  ]);
+
+  const added = (insertRes?.meta?.changes ?? 0) === 1;
+  if (!added && (updateRes?.meta?.changes ?? 0) === 0) {
+    throw new Error("Not found");
+  }
+
   refreshData();
-  return { added: data === true };
+  return { added };
 }
 
 export async function removeItem(collectionId, imdbID) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) throw new Error("Not authenticated");
 
-  const { data: owns } = await supabase
-    .from("collections")
-    .select("id")
-    .eq("id", collectionId)
-    .eq("user_id", user.id)
-    .maybeSingle();
+  const db = getDB();
+  const owns = await db
+    .prepare("SELECT id FROM collections WHERE id = ? AND user_id = ?")
+    .bind(collectionId, user.id)
+    .first();
   if (!owns) throw new Error("Not found");
 
-  await supabase
-    .from("collection_items")
-    .delete()
-    .eq("collection_id", collectionId)
-    .eq("imdb_id", imdbID);
-  await supabase
-    .from("collections")
-    .update({ updated_at: new Date().toISOString() })
-    .eq("id", collectionId)
-    .eq("user_id", user.id);
+  await db.batch([
+    db
+      .prepare(
+        "DELETE FROM collection_items WHERE collection_id = ? AND imdb_id = ?",
+      )
+      .bind(collectionId, imdbID),
+    db
+      .prepare("UPDATE collections SET updated_at = ? WHERE id = ? AND user_id = ?")
+      .bind(new Date().toISOString(), collectionId, user.id),
+  ]);
+
   refreshData();
 }
 
 export async function reorderItems(collectionId, orderedImdbIDs) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) throw new Error("Not authenticated");
 
-  const { error } = await supabase.rpc("collection_reorder", {
-    p_collection_id: collectionId,
-    p_ordered_imdb_ids: orderedImdbIDs,
-  });
-  if (error) throw new Error(error.message);
+  const db = getDB();
+  const owns = await db
+    .prepare("SELECT id FROM collections WHERE id = ? AND user_id = ?")
+    .bind(collectionId, user.id)
+    .first();
+  if (!owns) throw new Error("Not found");
+
+  const stmts = orderedImdbIDs.map((imdbId, idx) =>
+    db
+      .prepare(
+        "UPDATE collection_items SET position = ? WHERE collection_id = ? AND imdb_id = ?",
+      )
+      .bind(idx, collectionId, imdbId),
+  );
+  stmts.push(
+    db
+      .prepare("UPDATE collections SET updated_at = ? WHERE id = ? AND user_id = ?")
+      .bind(new Date().toISOString(), collectionId, user.id),
+  );
+
+  await db.batch(stmts);
   refreshData();
 }

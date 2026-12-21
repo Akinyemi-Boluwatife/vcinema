@@ -28,11 +28,17 @@ export default defineConfig({
     env: {
       ...responseStore.applicationWorker.env,
       ASSETS: bindings.assets(),
+      DB: bindings.d1({
+        id: "eb48f0c4-3cb2-4981-9ee7-3cb1b8d48b5e",
+        name: "vcinema-db",
+      }),
+      AVATARS: bindings.r2({ name: "vcinema-avatars" }),
+      PUBLIC_MEDIA_URL: bindings.text("https://media.vcinema.site"),
       OMDB_API_KEY: bindings.secret(),
       TMDB_READ_TOKEN: bindings.secret(),
-      SUPABASE_SERVICE_ROLE_KEY: bindings.secret(),
       DEEPSEEK_API_KEY: bindings.secret(),
-      CRON_SECRET: bindings.secret(),
+      AUTH_SECRET: bindings.secret(),
+      RESEND_API_KEY: bindings.secret(),
     },
   }),
 });
