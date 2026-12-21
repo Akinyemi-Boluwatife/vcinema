@@ -95,7 +95,7 @@ export default function GoogleSignInButton({ next }) {
     };
   }, [gsiReady, next, router]);
 
-  const overlayActive = gsiReady && !isPending && !error;
+  const overlayActive = gsiReady && !isPending && Boolean(CLIENT_ID);
 
   return (
     <div>

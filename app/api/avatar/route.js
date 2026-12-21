@@ -50,6 +50,11 @@ export async function POST(request) {
   const bucket = getAvatarsBucket();
   const db = getDB();
 
+  const prev = await db
+    .prepare("SELECT image FROM profiles WHERE id = ?")
+    .bind(user.id)
+    .first();
+
   const buf = await file.arrayBuffer();
   await bucket.put(key, buf, {
     httpMetadata: {
@@ -58,18 +63,15 @@ export async function POST(request) {
     },
   });
 
-  const prev = await db
-    .prepare("SELECT image FROM profiles WHERE id = ?")
-    .bind(user.id)
-    .first();
-
   try {
     await db
       .prepare("UPDATE profiles SET image = ?, updated_at = ? WHERE id = ?")
       .bind(imageUrl, new Date().toISOString(), user.id)
       .run();
   } catch (error) {
-    await bucket.delete(key);
+    try {
+      await bucket.delete(key);
+    } catch {}
     return NextResponse.json(
       { error: error?.message || "Failed to save avatar." },
       { status: 500 },
@@ -78,7 +80,9 @@ export async function POST(request) {
 
   const oldPath = ownedAvatarPath(prev?.image);
   if (oldPath && oldPath !== key) {
-    await bucket.delete(oldPath);
+    try {
+      await bucket.delete(oldPath);
+    } catch {}
   }
 
   revalidateTag(PUBLIC_TAG, "max");
@@ -112,7 +116,9 @@ export async function DELETE() {
 
   const oldPath = ownedAvatarPath(prev?.image);
   if (oldPath) {
-    await getAvatarsBucket().delete(oldPath);
+    try {
+      await getAvatarsBucket().delete(oldPath);
+    } catch {}
   }
 
   revalidateTag(PUBLIC_TAG, "max");

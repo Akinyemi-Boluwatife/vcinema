@@ -12,7 +12,9 @@ const VALID_TYPES = new Set(["email_verify", "password_reset"]);
 
 function safeNext(value) {
   if (typeof value !== "string") return DEFAULT_NEXT;
-  if (!value.startsWith("/") || value.startsWith("//")) return DEFAULT_NEXT;
+  if (!value.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+    return DEFAULT_NEXT;
+  }
   return value;
 }
 
@@ -58,14 +60,23 @@ export async function GET(request) {
     );
   }
 
-  await db.batch([
-    db.prepare("DELETE FROM auth_tokens WHERE token_hash = ?").bind(tokenHash),
-    db
-      .prepare(
-        "UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?"
-      )
-      .bind(now, row.user_id),
-  ]);
+  const del = await db
+    .prepare("DELETE FROM auth_tokens WHERE token_hash = ?")
+    .bind(tokenHash)
+    .run();
+
+  if ((del.meta?.changes ?? 0) !== 1) {
+    return NextResponse.redirect(
+      `${url.origin}/signin?error=auth_callback_failed`
+    );
+  }
+
+  await db
+    .prepare(
+      "UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?"
+    )
+    .bind(now, row.user_id)
+    .run();
 
   const fallbackNext =
     type === "password_reset" ? "/reset-password" : DEFAULT_NEXT;

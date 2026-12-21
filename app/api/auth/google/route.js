@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { createRemoteJWKSet, jwtVerify } from "jose";
-import { getDB } from "@/_lib/db";
+import { getDB, isUniqueViolation } from "@/_lib/db";
 import { createSession } from "@/_lib/session";
 
 const GOOGLE_JWKS = createRemoteJWKSet(
@@ -116,18 +116,28 @@ export async function POST(request) {
 
   if (!user) {
     const userId = crypto.randomUUID();
-    await db.batch([
-      db
-        .prepare(
-          "INSERT INTO users (id, email, email_verified, google_sub) VALUES (?, ?, ?, ?)"
-        )
-        .bind(userId, email, emailVerified ? 1 : 0, googleSub),
-      db
-        .prepare(
-          "INSERT OR IGNORE INTO profiles (id, name, image) VALUES (?, ?, ?)"
-        )
-        .bind(userId, name, picture),
-    ]);
+    try {
+      await db.batch([
+        db
+          .prepare(
+            "INSERT INTO users (id, email, email_verified, google_sub) VALUES (?, ?, ?, ?)"
+          )
+          .bind(userId, email, emailVerified ? 1 : 0, googleSub),
+        db
+          .prepare(
+            "INSERT OR IGNORE INTO profiles (id, name, image) VALUES (?, ?, ?)"
+          )
+          .bind(userId, name, picture),
+      ]);
+    } catch (err) {
+      if (isUniqueViolation(err)) {
+        return NextResponse.json(
+          { error: "An account with this email already exists." },
+          { status: 409 }
+        );
+      }
+      throw err;
+    }
     user = { id: userId, email };
   } else {
     await db

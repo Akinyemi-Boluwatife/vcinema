@@ -59,7 +59,6 @@ export default function ProfileSettingsForm({ initial }) {
   return (
     <div className="space-y-4">
       <AvatarUploader
-        userId={initial.id}
         currentImage={initial.image}
         name={initial.name}
         username={initial.username}

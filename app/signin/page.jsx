@@ -11,7 +11,9 @@ const ERROR_COPY = {
 
 function safeNext(value) {
   if (typeof value !== "string") return null;
-  if (!value.startsWith("/") || value.startsWith("//")) return null;
+  if (!value.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+    return null;
+  }
   return value;
 }
 
