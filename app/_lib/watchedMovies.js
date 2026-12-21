@@ -1,6 +1,7 @@
 "use server";
 import { auth } from "./auth";
 import { refreshData } from "./cache";
+import { getDB } from "./db";
 import { getMovieDetails } from "./omdb";
 
 function splitOmdbList(value) {
@@ -12,15 +13,16 @@ function splitOmdbList(value) {
 }
 
 export async function setMovieStatus(movie, status) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) throw new Error("Not authenticated");
 
-  const { data: existing } = await supabase
-    .from("watched_movies")
-    .select("status, watched_at")
-    .eq("user_id", user.id)
-    .eq("imdb_id", movie.imdbID)
-    .maybeSingle();
+  const db = getDB();
+  const existing = await db
+    .prepare(
+      "SELECT status, watched_at FROM watched_movies WHERE user_id = ? AND imdb_id = ?",
+    )
+    .bind(user.id, movie.imdbID)
+    .first();
 
   const now = new Date().toISOString();
   const becomingWatched =
@@ -39,41 +41,59 @@ export async function setMovieStatus(movie, status) {
   const director =
     movie.director && movie.director !== "N/A" ? movie.director : null;
 
-  await supabase.from("watched_movies").upsert(
-    {
-      user_id: user.id,
-      imdb_id: movie.imdbID,
-      title: movie.title,
-      poster: movie.poster,
-      year: movie.year,
-      imdb_rating: movie.imdbRating,
-      user_rating: movie.userRating ?? 0,
-      runtime: movie.runtime,
+  await db
+    .prepare(
+      `INSERT INTO watched_movies (
+        user_id, imdb_id, title, poster, year, imdb_rating, user_rating,
+        runtime, status, genres, director, actors, watched_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, imdb_id) DO UPDATE SET
+        title = excluded.title,
+        poster = excluded.poster,
+        year = excluded.year,
+        imdb_rating = excluded.imdb_rating,
+        user_rating = excluded.user_rating,
+        runtime = excluded.runtime,
+        status = excluded.status,
+        genres = excluded.genres,
+        director = excluded.director,
+        actors = excluded.actors,
+        watched_at = excluded.watched_at,
+        updated_at = excluded.updated_at`,
+    )
+    .bind(
+      user.id,
+      movie.imdbID,
+      movie.title ?? null,
+      movie.poster ?? null,
+      movie.year ?? null,
+      movie.imdbRating ?? null,
+      movie.userRating ?? 0,
+      movie.runtime ?? null,
       status,
-      genres,
+      JSON.stringify(genres),
       director,
-      actors,
-      watched_at: watchedAt,
-      updated_at: now,
-    },
-    { onConflict: "user_id,imdb_id" }
-  );
+      JSON.stringify(actors),
+      watchedAt,
+      now,
+    )
+    .run();
+
   refreshData();
 }
 
 export async function removeFromList(imdbID) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) throw new Error("Not authenticated");
-  await supabase
-    .from("watched_movies")
-    .delete()
-    .eq("user_id", user.id)
-    .eq("imdb_id", imdbID);
+  await getDB()
+    .prepare("DELETE FROM watched_movies WHERE user_id = ? AND imdb_id = ?")
+    .bind(user.id, imdbID)
+    .run();
   refreshData();
 }
 
 export async function updateWatchedDate(imdbID, isoDateString) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) throw new Error("Not authenticated");
 
   const parsed = new Date(isoDateString);
@@ -85,31 +105,28 @@ export async function updateWatchedDate(imdbID, isoDateString) {
 
   const iso = parsed.toISOString();
 
-  const { data, error } = await supabase
-    .from("watched_movies")
-    .update({ watched_at: iso })
-    .eq("user_id", user.id)
-    .eq("imdb_id", imdbID)
-    .eq("status", "watched")
-    .select("watched_at")
-    .maybeSingle();
+  const data = await getDB()
+    .prepare(
+      "UPDATE watched_movies SET watched_at = ? WHERE user_id = ? AND imdb_id = ? AND status = 'watched' RETURNING watched_at",
+    )
+    .bind(iso, user.id, imdbID)
+    .first();
 
-  if (error) throw new Error(error.message);
   if (!data) throw new Error("Movie is not marked watched");
   refreshData();
   return data.watched_at;
 }
 
 export async function quickAddToWatchlist(imdbID) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) throw new Error("Not authenticated");
 
-  const { data: existing } = await supabase
-    .from("watched_movies")
-    .select("status")
-    .eq("user_id", user.id)
-    .eq("imdb_id", imdbID)
-    .maybeSingle();
+  const existing = await getDB()
+    .prepare(
+      "SELECT status FROM watched_movies WHERE user_id = ? AND imdb_id = ?",
+    )
+    .bind(user.id, imdbID)
+    .first();
   if (existing) return { added: false };
 
   const m = await getMovieDetails(imdbID);

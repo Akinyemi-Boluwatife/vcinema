@@ -1,4 +1,5 @@
 import { auth } from "./auth";
+import { getDB, parseJsonArray } from "./db";
 import { getMovieDetails } from "./omdb";
 import { generateTasteBlurb } from "./deepseek";
 
@@ -23,9 +24,9 @@ function rowToWatched(row) {
     imdbRating: row.imdb_rating ?? 0,
     userRating: row.user_rating ?? 0,
     runtime: row.runtime ?? 0,
-    genres: row.genres ?? [],
+    genres: parseJsonArray(row.genres),
     director: row.director ?? null,
-    actors: row.actors ?? [],
+    actors: parseJsonArray(row.actors),
     watchedAt: row.watched_at ?? row.updated_at ?? null,
   };
 }
@@ -45,16 +46,22 @@ async function runWithConcurrency(items, limit, worker) {
 }
 
 export async function getWatchedWithMetadata() {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) return [];
 
-  const { data } = await supabase
-    .from("watched_movies")
-    .select("*")
-    .eq("user_id", user.id)
-    .eq("status", "watched");
+  const db = getDB();
+  const { results } = await db
+    .prepare(
+      "SELECT * FROM watched_movies WHERE user_id = ? AND status = 'watched'",
+    )
+    .bind(user.id)
+    .all();
 
-  const rows = data ?? [];
+  const rows = (results ?? []).map((r) => ({
+    ...r,
+    genres: parseJsonArray(r.genres),
+    actors: parseJsonArray(r.actors),
+  }));
   if (!rows.length) return [];
 
   const retryAfter = Date.now() - BACKFILL_RETRY_MS;
@@ -76,7 +83,6 @@ export async function getWatchedWithMetadata() {
     await runWithConcurrency(missing, BACKFILL_CONCURRENCY, async (row) => {
       const attemptedAt = new Date().toISOString();
       const details = await getMovieDetails(row.imdb_id).catch(() => null);
-      const patch = { metadata_backfill_attempted_at: attemptedAt };
 
       if (details) {
         const genres = splitOmdbList(details.Genre);
@@ -89,16 +95,28 @@ export async function getWatchedWithMetadata() {
         row.genres = genres;
         row.director = director;
         row.actors = actors;
-        patch.genres = genres;
-        patch.director = director;
-        patch.actors = actors;
-      }
 
-      await supabase
-        .from("watched_movies")
-        .update(patch)
-        .eq("user_id", user.id)
-        .eq("imdb_id", row.imdb_id);
+        await db
+          .prepare(
+            "UPDATE watched_movies SET metadata_backfill_attempted_at = ?, genres = ?, director = ?, actors = ? WHERE user_id = ? AND imdb_id = ?",
+          )
+          .bind(
+            attemptedAt,
+            JSON.stringify(genres),
+            director,
+            JSON.stringify(actors),
+            user.id,
+            row.imdb_id,
+          )
+          .run();
+      } else {
+        await db
+          .prepare(
+            "UPDATE watched_movies SET metadata_backfill_attempted_at = ? WHERE user_id = ? AND imdb_id = ?",
+          )
+          .bind(attemptedAt, user.id, row.imdb_id)
+          .run();
+      }
     });
   }
 
@@ -261,12 +279,13 @@ export async function aggregateStats(rows, userId = null) {
     : "Eclectic — keep rating to see your profile take shape.";
 
   if (userId) {
-    const { supabase } = await auth();
-    const { data: prof } = await supabase
-      .from("profiles")
-      .select("taste_blurb, taste_blurb_fingerprint")
-      .eq("id", userId)
-      .single();
+    const db = getDB();
+    const prof = await db
+      .prepare(
+        "SELECT taste_blurb, taste_blurb_fingerprint FROM profiles WHERE id = ?",
+      )
+      .bind(userId)
+      .first();
 
     if (prof?.taste_blurb && prof.taste_blurb_fingerprint === fingerprint) {
       blurb = prof.taste_blurb;
@@ -280,13 +299,12 @@ export async function aggregateStats(rows, userId = null) {
       });
       if (generated) {
         blurb = generated;
-        await supabase
-          .from("profiles")
-          .update({
-            taste_blurb: generated,
-            taste_blurb_fingerprint: fingerprint,
-          })
-          .eq("id", userId);
+        await db
+          .prepare(
+            "UPDATE profiles SET taste_blurb = ?, taste_blurb_fingerprint = ? WHERE id = ?",
+          )
+          .bind(generated, fingerprint, userId)
+          .run();
       }
     }
   }

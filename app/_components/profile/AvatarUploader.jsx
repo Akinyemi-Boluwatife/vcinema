@@ -6,19 +6,11 @@ import { Upload, Trash2 } from "lucide-react";
 import { Avatar, AvatarImage, AvatarFallback } from "@/components/ui/avatar";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
-import { createBrowserSupabase } from "@/_lib/supabase-browser";
-import { setProfileImage, removeProfileImage } from "@/_lib/actions";
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const ALLOWED = new Set(["image/jpeg", "image/png", "image/webp"]);
-const EXT_BY_MIME = {
-  "image/jpeg": "jpg",
-  "image/png": "png",
-  "image/webp": "webp",
-};
 
 export default function AvatarUploader({
-  userId,
   currentImage,
   name,
   username,
@@ -45,48 +37,43 @@ export default function AvatarUploader({
       return;
     }
 
-    const ext = EXT_BY_MIME[file.type];
-    const path = `${userId}/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+    const formData = new FormData();
+    formData.append("file", file);
 
     startTransition(async () => {
-      const supabase = createBrowserSupabase();
-      const { error: upErr } = await supabase.storage
-        .from("avatars")
-        .upload(path, file, {
-          cacheControl: "3600",
-          upsert: false,
-          contentType: file.type,
+      try {
+        const res = await fetch("/api/avatar", {
+          method: "POST",
+          body: formData,
         });
-      if (upErr) {
-        setError(upErr.message ?? "Upload failed. Try again.");
-        return;
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setError(data.error ?? "Upload failed. Try again.");
+          return;
+        }
+        setPreview(data.imageUrl);
+        refresh();
+      } catch {
+        setError("Upload failed. Try again.");
       }
-
-      const {
-        data: { publicUrl },
-      } = supabase.storage.from("avatars").getPublicUrl(path);
-
-      const result = await setProfileImage({ publicUrl, storagePath: path });
-      if (result?.error) {
-        await supabase.storage.from("avatars").remove([path]);
-        setError(result.error);
-        return;
-      }
-      setPreview(publicUrl);
-      refresh();
     });
   }
 
   function handleRemove() {
     setError(null);
     startTransition(async () => {
-      const result = await removeProfileImage();
-      if (result?.error) {
-        setError(result.error);
-        return;
+      try {
+        const res = await fetch("/api/avatar", { method: "DELETE" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          setError(data.error ?? "Failed to remove avatar.");
+          return;
+        }
+        setPreview(null);
+        refresh();
+      } catch {
+        setError("Failed to remove avatar.");
       }
-      setPreview(null);
-      refresh();
     });
   }
 

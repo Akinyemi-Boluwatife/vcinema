@@ -1,8 +1,13 @@
 import { cache } from "react";
 import { unstable_cache } from "next/cache";
-import { createAnonClient } from "./supabase";
 import { auth } from "./auth";
 import { PUBLIC_TAG, PUBLIC_TTL } from "./cache";
+import {
+  getDB,
+  getPublicMediaUrl,
+  isUniqueViolation,
+  parseJsonArray,
+} from "./db";
 
 const RESERVED = Object.freeze(new Set([
   "admin",
@@ -32,9 +37,8 @@ const RESERVED = Object.freeze(new Set([
 ]));
 
 const USERNAME_RE = /^[a-z0-9_-]{3,24}$/;
-const STORAGE_PUBLIC_PREFIX = "/storage/v1/object/public/avatars/";
 
-function ownedAvatarPath(url) {
+export function ownedAvatarPath(url) {
   if (typeof url !== "string") return null;
   let parsed;
   try {
@@ -42,10 +46,11 @@ function ownedAvatarPath(url) {
   } catch {
     return null;
   }
-  const expected = new URL(process.env.NEXT_PUBLIC_SUPABASE_URL);
-  if (parsed.host !== expected.host) return null;
-  if (!parsed.pathname.startsWith(STORAGE_PUBLIC_PREFIX)) return null;
-  return parsed.pathname.slice(STORAGE_PUBLIC_PREFIX.length) || null;
+  const expected = new URL(getPublicMediaUrl());
+  if (parsed.origin !== expected.origin) return null;
+  const key = parsed.pathname.replace(/^\/+/, "");
+  if (!key.startsWith("avatars/")) return null;
+  return key;
 }
 
 async function validateUsername(raw) {
@@ -85,9 +90,9 @@ function toWatched(row) {
     userRating: row.user_rating,
     runtime: row.runtime,
     status: row.status,
-    genres: row.genres ?? [],
+    genres: parseJsonArray(row.genres),
     director: row.director ?? null,
-    actors: row.actors ?? [],
+    actors: parseJsonArray(row.actors),
     watchedAt: row.watched_at ?? null,
   };
 }
@@ -106,15 +111,13 @@ function toCollection(row, extra = {}) {
   };
 }
 
-
 export const getMyProfile = cache(async () => {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) return null;
-  const { data } = await supabase
-    .from("profiles")
-    .select("*")
-    .eq("id", user.id)
-    .maybeSingle();
+  const data = await getDB()
+    .prepare("SELECT * FROM profiles WHERE id = ?")
+    .bind(user.id)
+    .first();
   return data ? toProfile(data) : null;
 });
 
@@ -124,46 +127,59 @@ export async function updateMyProfile({
   showWatched,
   showStats,
 }) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) return { error: "Not authenticated." };
 
-  const patch = { updated_at: new Date().toISOString() };
+  const sets = ["updated_at = ?"];
+  const binds = [new Date().toISOString()];
 
   if (username !== undefined && username !== null && username !== "") {
     const v = await validateUsername(username);
     if (!v.ok) return { error: v.error };
-    patch.username = v.value;
+    sets.push("username = ?");
+    binds.push(v.value);
   } else if (username === null || username === "") {
-    patch.username = null;
+    sets.push("username = ?");
+    binds.push(null);
   }
 
-  if (isPublic !== undefined) patch.is_public = !!isPublic;
-  if (showWatched !== undefined) patch.show_watched = !!showWatched;
-  if (showStats !== undefined) patch.show_stats = !!showStats;
+  if (isPublic !== undefined) {
+    sets.push("is_public = ?");
+    binds.push(isPublic ? 1 : 0);
+  }
+  if (showWatched !== undefined) {
+    sets.push("show_watched = ?");
+    binds.push(showWatched ? 1 : 0);
+  }
+  if (showStats !== undefined) {
+    sets.push("show_stats = ?");
+    binds.push(showStats ? 1 : 0);
+  }
 
-  const { error } = await supabase
-    .from("profiles")
-    .update(patch)
-    .eq("id", user.id);
+  binds.push(user.id);
 
-  if (error) {
-    if (error.code === "23505") {
+  try {
+    await getDB()
+      .prepare(`UPDATE profiles SET ${sets.join(", ")} WHERE id = ?`)
+      .bind(...binds)
+      .run();
+  } catch (error) {
+    if (isUniqueViolation(error)) {
       return { error: "Username already taken." };
     }
-    return { error: error.message };
+    return { error: error?.message || "Failed to update profile." };
   }
   return { ok: true };
 }
 
 const fetchPublicProfile = unstable_cache(
   async (value) => {
-    const supabase = createAnonClient();
-    const { data } = await supabase
-      .from("profiles")
-      .select("*")
-      .ilike("username", value)
-      .eq("is_public", true)
-      .maybeSingle();
+    const data = await getDB()
+      .prepare(
+        "SELECT * FROM profiles WHERE username = ? COLLATE NOCASE AND is_public = 1",
+      )
+      .bind(value)
+      .first();
     return data ? toProfile(data) : null;
   },
   ["public-profile"],
@@ -172,14 +188,13 @@ const fetchPublicProfile = unstable_cache(
 
 const fetchPublicWatched = unstable_cache(
   async (userId) => {
-    const supabase = createAnonClient();
-    const { data } = await supabase
-      .from("watched_movies")
-      .select("*")
-      .eq("user_id", userId)
-      .eq("status", "watched")
-      .order("watched_at", { ascending: false, nullsFirst: false });
-    return (data ?? []).map(toWatched);
+    const { results } = await getDB()
+      .prepare(
+        "SELECT * FROM watched_movies WHERE user_id = ? AND status = 'watched' ORDER BY watched_at DESC NULLS LAST",
+      )
+      .bind(userId)
+      .all();
+    return (results ?? []).map(toWatched);
   },
   ["public-watched"],
   { tags: [PUBLIC_TAG], revalidate: PUBLIC_TTL },
@@ -187,23 +202,24 @@ const fetchPublicWatched = unstable_cache(
 
 const fetchPublicCollections = unstable_cache(
   async (userId) => {
-    const supabase = createAnonClient();
-    const { data: collections } = await supabase
-      .from("collections")
-      .select("*")
-      .eq("user_id", userId)
-      .eq("is_public", true)
-      .order("updated_at", { ascending: false });
+    const db = getDB();
+    const { results: collections } = await db
+      .prepare(
+        "SELECT * FROM collections WHERE user_id = ? AND is_public = 1 ORDER BY updated_at DESC",
+      )
+      .bind(userId)
+      .all();
 
     const rows = collections ?? [];
     if (!rows.length) return [];
 
     const ids = rows.map((r) => r.id);
-    const { data: items } = await supabase
-      .from("collection_items")
-      .select("collection_id, poster, position")
-      .in("collection_id", ids)
-      .order("position", { ascending: true });
+    const { results: items } = await db
+      .prepare(
+        "SELECT collection_id, poster, position FROM collection_items WHERE collection_id IN (SELECT value FROM json_each(?)) ORDER BY position ASC",
+      )
+      .bind(JSON.stringify(ids))
+      .all();
 
     const meta = new Map();
     for (const id of ids) meta.set(id, { count: 0, coverPoster: null });
@@ -250,56 +266,3 @@ export const getPublicCollections = cache(async (username) => {
   if (!profile) return [];
   return fetchPublicCollections(profile.id);
 });
-
-export async function setMyAvatar({ publicUrl, storagePath }) {
-  const { supabase, user } = await auth();
-  if (!user) return { error: "Not authenticated." };
-
-  if (!storagePath || !storagePath.startsWith(`${user.id}/`)) {
-    return { error: "Invalid avatar path." };
-  }
-  if (typeof publicUrl !== "string" || !ownedAvatarPath(publicUrl)) {
-    return { error: "Invalid avatar URL." };
-  }
-
-  const [{ data: prev }, { error }] = await Promise.all([
-    supabase
-      .from("profiles")
-      .select("image")
-      .eq("id", user.id)
-      .maybeSingle(),
-    supabase
-      .from("profiles")
-      .update({ image: publicUrl, updated_at: new Date().toISOString() })
-      .eq("id", user.id),
-  ]);
-  if (error) return { error: error.message };
-
-  const oldPath = ownedAvatarPath(prev?.image);
-  if (oldPath && oldPath !== storagePath) {
-    await supabase.storage.from("avatars").remove([oldPath]);
-  }
-  return { ok: true };
-}
-
-export async function removeMyAvatar() {
-  const { supabase, user } = await auth();
-  if (!user) return { error: "Not authenticated." };
-
-  const [{ data: prev }, { error }] = await Promise.all([
-    supabase
-      .from("profiles")
-      .select("image")
-      .eq("id", user.id)
-      .maybeSingle(),
-    supabase
-      .from("profiles")
-      .update({ image: null, updated_at: new Date().toISOString() })
-      .eq("id", user.id),
-  ]);
-  if (error) return { error: error.message };
-
-  const oldPath = ownedAvatarPath(prev?.image);
-  if (oldPath) await supabase.storage.from("avatars").remove([oldPath]);
-  return { ok: true };
-}

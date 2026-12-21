@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { createServerClient } from "@supabase/ssr";
+import { SESSION_COOKIE, verifySessionToken } from "./app/_lib/session";
 
 const PROTECTED = [
   "/searchMovies",
@@ -7,40 +7,32 @@ const PROTECTED = [
   "/movieDetails",
   "/stats",
   "/lists",
+  "/profile",
 ];
 
 export async function proxy(request) {
-  let response = NextResponse.next({ request });
-
-  const supabase = createServerClient(
-    process.env.NEXT_PUBLIC_SUPABASE_URL,
-    process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY,
-    {
-      cookies: {
-        getAll: () => request.cookies.getAll(),
-        setAll: (toSet) =>
-          toSet.forEach(({ name, value, options }) =>
-            response.cookies.set(name, value, options)
-          ),
-      },
-    }
-  );
-
-  const { data } = await supabase.auth.getClaims();
-  const user = data?.claims ?? null;
-
   const path = request.nextUrl.pathname;
   const needsAuth = PROTECTED.some(
     (p) => path === p || path.startsWith(`${p}/`)
   );
 
-  if (needsAuth && !user) {
+  if (!needsAuth) {
+    return NextResponse.next();
+  }
+
+  const token = request.cookies.get(SESSION_COOKIE)?.value;
+  const session = token ? await verifySessionToken(token) : null;
+
+  if (!session) {
     const url = request.nextUrl.clone();
     url.pathname = "/signin";
+    const next = path + request.nextUrl.search;
+    url.search = "";
+    url.searchParams.set("next", next);
     return NextResponse.redirect(url);
   }
 
-  return response;
+  return NextResponse.next();
 }
 
 export const config = {

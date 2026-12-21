@@ -1,4 +1,5 @@
 import { auth } from "./auth";
+import { getDB, parseJsonArray } from "./db";
 
 function toMovie(row) {
   return {
@@ -10,15 +11,15 @@ function toMovie(row) {
     userRating: row.user_rating,
     runtime: row.runtime,
     status: row.status,
-    genres: row.genres ?? [],
+    genres: parseJsonArray(row.genres),
     director: row.director ?? null,
-    actors: row.actors ?? [],
+    actors: parseJsonArray(row.actors),
     watchedAt: row.watched_at ?? null,
   };
 }
 
 export async function getMoviesByStatus(status, sortBy, sortOrder = "desc") {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) return [];
 
   const columnMapping = {
@@ -31,64 +32,74 @@ export async function getMoviesByStatus(status, sortBy, sortOrder = "desc") {
   };
 
   const targetColumn = columnMapping[sortBy] || "updated_at";
-  const isAscending = sortOrder === "asc";
+  const direction = sortOrder === "asc" ? "ASC" : "DESC";
 
-  const { data } = await supabase
-    .from("watched_movies")
-    .select(
-      "imdb_id, title, poster, year, imdb_rating, user_rating, runtime, status, watched_at, updated_at",
+  const { results } = await getDB()
+    .prepare(
+      `SELECT imdb_id, title, poster, year, imdb_rating, user_rating, runtime, status, watched_at, updated_at
+       FROM watched_movies
+       WHERE user_id = ? AND status = ?
+       ORDER BY ${targetColumn} ${direction}`,
     )
-    .eq("user_id", user.id)
-    .eq("status", status)
-    .order(targetColumn, { ascending: isAscending });
+    .bind(user.id, status)
+    .all();
 
-  return (data ?? []).map(toMovie);
+  return (results ?? []).map(toMovie);
 }
 
 export async function getMovieStatuses(imdbIDs) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user || !imdbIDs.length) return {};
-  const { data } = await supabase
-    .from("watched_movies")
-    .select("imdb_id, status")
-    .eq("user_id", user.id)
-    .in("imdb_id", imdbIDs);
-  return Object.fromEntries((data ?? []).map((r) => [r.imdb_id, r.status]));
+  const { results } = await getDB()
+    .prepare(
+      "SELECT imdb_id, status FROM watched_movies WHERE user_id = ? AND imdb_id IN (SELECT value FROM json_each(?))",
+    )
+    .bind(user.id, JSON.stringify(imdbIDs))
+    .all();
+  return Object.fromEntries((results ?? []).map((r) => [r.imdb_id, r.status]));
 }
 
 export async function getMovieEntry(imdbID) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) return null;
-  const { data } = await supabase
-    .from("watched_movies")
-    .select("*")
-    .eq("user_id", user.id)
-    .eq("imdb_id", imdbID)
-    .maybeSingle();
+  const data = await getDB()
+    .prepare("SELECT * FROM watched_movies WHERE user_id = ? AND imdb_id = ?")
+    .bind(user.id, imdbID)
+    .first();
   return data ? toMovie(data) : null;
 }
 
 export async function getWatchHistory({ year, limit } = {}) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) return [];
 
-  let query = supabase
-    .from("watched_movies")
-    .select(
-      "imdb_id, title, poster, year, imdb_rating, user_rating, runtime, status, watched_at",
-    )
-    .eq("user_id", user.id)
-    .eq("status", "watched")
-    .not("watched_at", "is", null)
-    .order("watched_at", { ascending: false });
+  const conditions = [
+    "user_id = ?",
+    "status = 'watched'",
+    "watched_at IS NOT NULL",
+  ];
+  const binds = [user.id];
 
   if (year) {
     const start = `${year}-01-01T00:00:00.000Z`;
     const end = `${Number(year) + 1}-01-01T00:00:00.000Z`;
-    query = query.gte("watched_at", start).lt("watched_at", end);
+    conditions.push("watched_at >= ?", "watched_at < ?");
+    binds.push(start, end);
   }
-  if (limit) query = query.limit(limit);
 
-  const { data } = await query;
-  return (data ?? []).map(toMovie);
+  let sql = `SELECT imdb_id, title, poster, year, imdb_rating, user_rating, runtime, status, watched_at
+    FROM watched_movies
+    WHERE ${conditions.join(" AND ")}
+    ORDER BY watched_at DESC`;
+
+  if (limit) {
+    sql += " LIMIT ?";
+    binds.push(limit);
+  }
+
+  const { results } = await getDB()
+    .prepare(sql)
+    .bind(...binds)
+    .all();
+  return (results ?? []).map(toMovie);
 }

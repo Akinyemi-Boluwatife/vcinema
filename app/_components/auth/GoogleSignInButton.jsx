@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import Script from "next/script";
 import { FcGoogle } from "react-icons/fc";
 import { Button } from "@/components/ui/button";
-import { createBrowserSupabase } from "@/_lib/supabase-browser";
 
 const CLIENT_ID = process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID;
 const DEFAULT_NEXT = "/searchMovies";
@@ -25,14 +24,17 @@ async function createNoncePair() {
 export default function GoogleSignInButton({ next }) {
   const router = useRouter();
   const mounted = useSyncExternalStore(() => () => {}, () => true, () => false);
-  // Google's real button renders here, but it is never shown — see below.
-  const hiddenButtonRef = useRef(null);
+  const wrapperRef = useRef(null);
+  const gsiOverlayRef = useRef(null);
   const [scriptReady, setScriptReady] = useState(false);
   const [isPending, setIsPending] = useState(false);
   const [error, setError] = useState(null);
 
+  const gsiReady =
+    mounted && (scriptReady || Boolean(window.google?.accounts?.id));
+
   useEffect(() => {
-    if (!scriptReady || !mounted || !hiddenButtonRef.current) return;
+    if (!gsiReady || !gsiOverlayRef.current) return;
     if (!CLIENT_ID) {
       setError("Google sign-in is not configured.");
       return;
@@ -42,7 +44,9 @@ export default function GoogleSignInButton({ next }) {
 
     (async () => {
       const { nonce, hashedNonce } = await createNoncePair();
-      if (cancelled || !hiddenButtonRef.current) return;
+      if (cancelled || !gsiOverlayRef.current || !window.google?.accounts?.id) {
+        return;
+      }
 
       window.google.accounts.id.initialize({
         client_id: CLIENT_ID,
@@ -51,45 +55,47 @@ export default function GoogleSignInButton({ next }) {
         callback: async ({ credential }) => {
           setError(null);
           setIsPending(true);
-          const supabase = createBrowserSupabase();
-          const { error: signInError } = await supabase.auth.signInWithIdToken(
-            { provider: "google", token: credential, nonce }
-          );
-          if (signInError) {
+          try {
+            const res = await fetch("/api/auth/google", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ credential, nonce }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              setIsPending(false);
+              setError(data.error || "Google sign-in failed.");
+              return;
+            }
+            router.push(next || DEFAULT_NEXT);
+            router.refresh();
+          } catch {
             setIsPending(false);
-            setError(signInError.message);
-            return;
+            setError("Google sign-in failed. Please try again.");
           }
-          router.push(next || DEFAULT_NEXT);
-          router.refresh();
         },
       });
 
-      // Google renders a different button depending on the browser's Google
-      // session state — a plain "Continue with Google" bar, or (when the user
-      // is already signed into Google) a personalized "Continue as X" card.
-      // Both use Google's own internal, undocumented, unstable class names, so
-      // there is no reliable way to restyle them to match this app. Instead we
-      // never show this button at all: it renders into a real, laid-out but
-      // visually hidden node, and our own dark button (below) forwards a real
-      // click to it. Size/theme are irrelevant since it's never seen.
-      window.google.accounts.id.renderButton(hiddenButtonRef.current, {
+      const width = Math.min(
+        Math.max(wrapperRef.current?.offsetWidth || 380, 200),
+        400
+      );
+      gsiOverlayRef.current.innerHTML = "";
+      window.google.accounts.id.renderButton(gsiOverlayRef.current, {
         type: "standard",
-        width: 300,
+        theme: "outline",
+        size: "large",
+        width,
+        text: "continue_with",
       });
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [scriptReady, mounted, next, router]);
+  }, [gsiReady, next, router]);
 
-  function handleClick() {
-    const target = hiddenButtonRef.current?.querySelector(
-      '[role="button"]'
-    );
-    target?.click();
-  }
+  const overlayActive = gsiReady && !isPending && !error;
 
   return (
     <div>
@@ -99,28 +105,31 @@ export default function GoogleSignInButton({ next }) {
         onReady={() => setScriptReady(true)}
       />
 
-      {/* Real Google button: off-screen, non-interactive to the user (inert),
-          hidden from assistive tech. Our visible button below forwards a real
-          click to it synchronously, inside the same user gesture, so Google's
-          account picker / FedCM prompt still opens normally. */}
       <div
-        ref={hiddenButtonRef}
-        inert
-        aria-hidden="true"
-        className="absolute opacity-0 -z-10"
-        style={{ pointerEvents: "none" }}
-      />
-
-      <Button
-        type="button"
-        variant="outline"
-        onClick={handleClick}
-        disabled={!scriptReady || !mounted || isPending || !!error}
-        className="w-full h-11 text-sm font-medium"
+        ref={wrapperRef}
+        className="group relative w-full h-11 overflow-hidden rounded-md"
       >
-        <FcGoogle className="text-xl shrink-0" aria-hidden />
-        {isPending ? "Signing in…" : "Continue with Google"}
-      </Button>
+        <Button
+          type="button"
+          variant="outline"
+          tabIndex={overlayActive ? -1 : 0}
+          aria-hidden={overlayActive ? "true" : undefined}
+          disabled={!overlayActive}
+          className="w-full h-11 text-sm font-medium pointer-events-none group-hover:bg-muted group-hover:text-foreground dark:group-hover:bg-input/50"
+        >
+          <FcGoogle className="text-xl shrink-0" aria-hidden />
+          {isPending ? "Signing in…" : "Continue with Google"}
+        </Button>
+
+        {/* Transparent overlay of Google's real GSI iframe so user clicks
+            land directly on it without synthetic click forwarding. */}
+        <div
+          ref={gsiOverlayRef}
+          className={`absolute inset-0 z-10 flex items-center justify-center overflow-hidden opacity-[0.001] scale-y-110 ${
+            overlayActive ? "cursor-pointer" : "pointer-events-none"
+          }`}
+        />
+      </div>
 
       {isPending && !error && (
         <p className="mt-2 text-center text-xs text-muted-foreground">

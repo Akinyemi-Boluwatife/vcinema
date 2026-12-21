@@ -1,7 +1,7 @@
 import { unstable_cache } from "next/cache";
-import { createAnonClient } from "./supabase";
 import { auth } from "./auth";
 import { PUBLIC_TAG, PUBLIC_TTL } from "./cache";
+import { getDB } from "./db";
 
 export function toCollection(row, extra = {}) {
   return {
@@ -28,43 +28,43 @@ function toItem(row) {
 }
 
 export async function getMyCollection(id) {
-  const { supabase, user } = await auth();
+  const { user } = await auth();
   if (!user) return null;
 
-  const { data: row } = await supabase
-    .from("collections")
-    .select("*")
-    .eq("id", id)
-    .eq("user_id", user.id)
-    .maybeSingle();
+  const db = getDB();
+  const row = await db
+    .prepare("SELECT * FROM collections WHERE id = ? AND user_id = ?")
+    .bind(id, user.id)
+    .first();
   if (!row) return null;
 
-  const { data: items } = await supabase
-    .from("collection_items")
-    .select("*")
-    .eq("collection_id", id)
-    .order("position", { ascending: true });
+  const { results: items } = await db
+    .prepare(
+      "SELECT * FROM collection_items WHERE collection_id = ? ORDER BY position ASC",
+    )
+    .bind(id)
+    .all();
 
   return toCollection(row, { items: (items ?? []).map(toItem) });
 }
 
 const fetchPublicCollection = unstable_cache(
   async (slug) => {
-    const supabase = createAnonClient();
-
-    const { data: row } = await supabase
-      .from("collections")
-      .select("*")
-      .eq("public_slug", slug)
-      .eq("is_public", true)
-      .maybeSingle();
+    const db = getDB();
+    const row = await db
+      .prepare(
+        "SELECT * FROM collections WHERE public_slug = ? AND is_public = 1",
+      )
+      .bind(slug)
+      .first();
     if (!row) return null;
 
-    const { data: items } = await supabase
-      .from("collection_items")
-      .select("*")
-      .eq("collection_id", row.id)
-      .order("position", { ascending: true });
+    const { results: items } = await db
+      .prepare(
+        "SELECT * FROM collection_items WHERE collection_id = ? ORDER BY position ASC",
+      )
+      .bind(row.id)
+      .all();
 
     return toCollection(row, { items: (items ?? []).map(toItem) });
   },
