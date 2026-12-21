@@ -24,7 +24,9 @@ const RESET_TOKEN_TTL_MS = 60 * 60 * 1000;
 
 function safeNext(value) {
   if (typeof value !== "string") return DEFAULT_NEXT;
-  if (!value.startsWith("/") || value.startsWith("//")) return DEFAULT_NEXT;
+  if (!value.startsWith("/") || value.startsWith("//") || value.includes("\\")) {
+    return DEFAULT_NEXT;
+  }
   return value;
 }
 
@@ -33,12 +35,10 @@ function sha256Hex(value) {
 }
 
 async function getOrigin() {
+  const siteUrl = process.env.NEXT_PUBLIC_SITE_URL?.replace(/\/+$/, "");
+  if (siteUrl) return siteUrl;
   const h = await headers();
-  return (
-    h.get("origin") ||
-    process.env.NEXT_PUBLIC_SITE_URL ||
-    "https://vcinema.site"
-  );
+  return h.get("origin") || "https://vcinema.site";
 }
 
 export async function signInWithCredentials({ email, password, next }) {
